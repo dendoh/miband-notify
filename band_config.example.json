@@ -1,0 +1,8 @@
+{
+  "name": "My Mi Band 8",
+  "model": "miwear.watch.m66gl",
+  "mac": "AA:BB:CC:DD:EE:FF",
+  "auth_key": "00000000000000000000000000000000",
+  "key_source": "encrypt_key",
+  "package": "com.xiaomi.wearable"
+}

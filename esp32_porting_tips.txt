@@ -1,0 +1,329 @@
+ESP32 PORTING TIPS: MI BAND 8 NOTIFICATIONS WITH ARDUINO IDE
+Prepared: 2026-10-17
+
+Purpose and assumptions
+-----------------------
+This is a high-level guide to porting the existing miband_notify.py behavior
+to an Arduino C++ sketch. It contains no implementation code.
+
+Assume the regular Xiaomi Smart Band 8 has already been paired in Mi Fitness
+and its working authentication key and Bluetooth MAC address are available.
+Those permanent values will be hardcoded in the sketch. The ESP32 will connect
+directly to the band; neither the Android phone nor ADB is needed at runtime.
+
+The Python sender was tested with this user's Band 8. An ESP32 implementation
+has not been built or tested here. Use the Python behavior as the reference
+for that device and firmware, rather than assuming all Mi Band generations
+use the same protocol. Older Huami-band tutorials are not interchangeable.
+
+
+1. Choose the board and library combination first
+------------------------------------------------
+Use a board with native Bluetooth Low Energy support, such as the original
+ESP32, ESP32-C3, or ESP32-S3. ESP32-S2 lacks Bluetooth. Check the actual chip,
+not just the development board's marketing name. [1]
+
+Install Espressif's board package in Arduino IDE and select the exact board
+and port. NimBLE-Arduino is a suitable BLE client library for this project.
+Start with its client examples and the documentation matching the installed
+version. Avoid mixing NimBLE and another BLE library in the same sketch. [2]
+
+Confirm early that the crypto facilities available in the chosen Arduino
+core provide HMAC-SHA256 and AES-CCM. Mbed TLS is integrated with ESP-IDF, but
+its version and enabled features depend on the Arduino core build. Verify
+the available interfaces rather than copying calls from a different release.
+Record the working board-package and library versions once established. [6]
+
+
+2. Decide what to hardcode and what must remain dynamic
+------------------------------------------------------
+Permanent settings can include the band's MAC, its verified 16-byte auth key,
+a friendly name, the protocol UUIDs, timeout values, and default message text.
+
+The extracted key's 32 hexadecimal characters represent 16 bytes. The crypto
+library must receive those bytes, not the text characters of the hex string.
+For the band already tested in this project, encrypt_key was the correct
+source. Use the verified auth_key value from the selected config.
+
+Session keys, random handshake nonces, and message counters are runtime state.
+Never hardcode captured handshake packets or reuse a previous connection's
+session keys. Generate a fresh handshake whenever the connection is rebuilt.
+
+The ESP32 does not need JSON parsing, the band registry, ADB subprocesses,
+Android package names, or the phone serial. Replace those desktop concerns
+with a small collection of fixed device settings.
+
+Hardcoded keys are present in the sketch and compiled firmware. Keep actual
+credentials out of shared examples and routine Serial Monitor output.
+
+
+3. Establish the correct BLE role and endpoints
+-----------------------------------------------
+The ESP32 acts as the central/GATT client; the band is the peripheral/GATT
+server. The ESP32 initiates scanning, connection, and characteristic writes.
+BLE event notifications are incoming byte packets, distinct from the text
+notifications shown on the band's screen.
+
+Relevant identifiers from this project's working protocol reference:
+
+  Xiaomi service:     0000fe95-0000-1000-8000-00805f9b34fb
+  Incoming commands:  00000051-0000-1000-8000-00805f9b34fb
+  Outgoing commands:  00000052-0000-1000-8000-00805f9b34fb
+
+Scan for the configured MAC, and retain the advertised address type when
+connecting. Public and random BLE addresses are distinct; do not assume that
+a MAC string alone specifies the correct type. Connecting using the matching
+scan result helps preserve that information. [2, 5]
+
+After connecting, discover the required service and characteristics. Subscribe
+to incoming events on both command characteristics before authenticating:
+the outgoing-command endpoint also delivers acknowledgements. Check every
+discovery, subscription, and write result. [3, 4]
+
+Select the write mode supported by the characteristic. A BLE write response
+is different from Xiaomi's own protocol acknowledgement. Receiving the former
+does not mean the latter can be skipped.
+
+
+4. Make the band available before connecting
+-------------------------------------------
+Disconnect Mi Fitness and any running PC sender while testing the ESP32.
+Turning off the phone's Bluetooth is a simple way to prevent it from taking
+the connection back. Do not unpair or factory-reset the band just to disconnect;
+that can invalidate the saved key and change the information needed to connect.
+
+The desktop script's optional pause-and-reopen-Mi-Fitness feature has no direct
+equivalent in this standalone ESP32 design. Manage the competing phone
+connection separately. Treat ordinary BLE connection and Xiaomi application
+authentication as separate stages; a connected status alone is not permission
+to send screen notifications.
+
+
+5. Replace Python's async workflow with explicit states
+------------------------------------------------------
+Organize the sketch around connection preparation, discovery, subscription,
+authentication, readiness, message sending, acknowledgement waiting, and
+recovery. Each stage should have a clear success condition and a deadline.
+
+Use Arduino's repeating loop, or a dedicated task, to advance that state
+machine. Avoid a long chain of fixed delays that assumes each reply will
+arrive at a particular time. The Python queues and background reader become
+event queues and a protocol-processing task in the ESP32 design.
+
+Keep BLE callbacks short. Copy incoming bytes into owned storage and queue
+them for processing. Do not retain a callback's temporary data pointer or
+wait inside the callback for a reply that another callback must deliver.
+Process queued events promptly enough to return protocol acknowledgements.
+
+The BLE callback and Arduino loop may run in different FreeRTOS tasks.
+Protect shared state with an appropriate queue or synchronization mechanism;
+a library being thread-safe does not automatically protect your application
+buffers. Permit only one outstanding outgoing protocol message per band.
+
+On disconnect, discard stale events, partial messages, and session state.
+Use bounded retry delays, and restart authentication after reconnecting.
+Allow the scheduler to run so waiting does not trigger the watchdog.
+
+
+6. Carry over the complete authentication exchange
+-------------------------------------------------
+The handshake proves that the ESP32 and band know the same saved secret and
+derives temporary encryption material for the connection. Its broad stages are:
+
+  - Generate and send a fresh client nonce.
+  - Receive the band's nonce and authentication proof.
+  - Derive the direction-specific keys and nonce prefixes.
+  - Verify the band's proof before proceeding.
+  - Send the client's proof and encrypted client-information payload.
+  - Wait for the expected successful authentication response.
+  - Enable encrypted message transport for this connection.
+
+Preserve the existing HMAC-SHA256 key-derivation inputs, their order, and the
+miwear-auth context label. Receive and transmit keys are different. Their
+names are from the ESP32 client's perspective, just as they are from the
+Python client's perspective in the current implementation.
+
+Use the platform's hardware-backed random-byte facility under the entropy
+conditions documented for the selected chip. For the original ESP32,
+initializing Bluetooth supplies the radio-related entropy condition described
+by Espressif. Do not use a fixed seed or a predictable timestamp as the nonce. [7]
+
+For initial compatibility, preserve the client-information representation
+already used by the working script. Its reported API level, client name,
+region, and other protocol fields are handshake data, not requirements for
+an Android OS to be running on the ESP32.
+
+
+7. Match the cryptography parameters and byte layout
+---------------------------------------------------
+The working Band 8 implementation uses AES-128-CCM with a 12-byte nonce,
+a 4-byte authentication tag, and no additional authenticated data. Match
+these settings exactly when choosing the ESP32 crypto interface.
+
+Python's AESCCM result includes the tag after the ciphertext. Some Mbed TLS
+interfaces use a separate tag buffer. Arrange the final transmitted bytes
+to match the Python format, and separate them correctly when decrypting.
+Always verify the received tag; failed authentication must reject the data. [8]
+
+The outgoing packet counter contributes to the nonce and also appears in the
+transport framing. The Python implementation uses counter zero for encrypted
+handshake device information and starts subsequent messages at one. Reconnect
+and reauthenticate before the transmitted 16-bit counter can wrap.
+
+Do not assume incoming messages use the same counter layout as outgoing ones.
+Follow the receive-side nonce construction and framing in the working Python
+implementation. A reconnect must create fresh session material before counters
+are reset.
+
+Compare ESP32 and Python crypto results using artificial test keys and fixed
+test nonces first. Live handshake nonces must remain fresh and random, so
+whole encrypted captures from different live sessions will naturally differ.
+
+
+8. Port the small protobuf layer deliberately
+--------------------------------------------
+Retain the same field numbers, wire types, nested messages, explicit zero
+values, and empty fields as the current sender. JSON is not the format sent
+over Bluetooth. A generic BLE text-write example will not create a valid
+Mi Band notification.
+
+A small manual encoder/decoder can mirror the Python helpers. A generated
+embedded protobuf implementation is another option, provided its schema and
+field-presence behavior match reference/xiaomi.proto. In particular, do not
+silently drop an explicitly encoded zero-valued subtype during a port.
+
+Encode notification text as UTF-8 and count byte lengths. Keep the app name,
+title, body, timestamp, and notification ID in the same message hierarchy.
+Preserve little-endian encoding where the binary fields require it, and the
+floating-point representation used by the handshake's client-information field.
+
+The ESP32 needs a source of wall-clock time for meaningful notification
+timestamps. Uptime since boot is not a calendar timestamp. Network time is
+one option, and an RTC or externally supplied time is another; Wi-Fi is not
+required for the BLE transport itself. Establish the intended time zone.
+
+
+9. Respect packet sizes and Xiaomi's fragmentation
+--------------------------------------------------
+Request a suitable BLE MTU and use the actual negotiated result. The PC test
+used MTU 247, leaving 244 bytes before Xiaomi's own framing overhead. That
+result is not guaranteed for an ESP32 connection. An MTU of 23 leaves only
+20 bytes before Xiaomi framing, which can require even handshake messages
+to be split. Account for the selected write method's limits as well. [2]
+
+Keep the protocol's single-packet and chunked-message paths. For encrypted
+messages, encrypt the complete payload before splitting it into numbered
+fragments. Preserve the transfer-start exchange, acknowledgements, missing-
+fragment requests, and completion handling used by the current sender.
+
+On receive, reassemble by fragment number before decoding the message. Bound
+the accepted size and fragment count. Decide how to recover from missing
+fragments or timeout; do not wait indefinitely for an incomplete message.
+
+Bluetooth's own lower-level segmentation does not replace Xiaomi's application
+framing. A successful large write at the library level is not evidence that
+the band received a correctly framed command.
+
+
+10. Budget memory and manage binary buffers explicitly
+------------------------------------------------------
+Python hides most buffer management. In C++, allocate for the complete encoded
+message, transport headers, encryption counter, and authentication tag, plus
+the incoming-fragment queue. Choose practical maximum message and queue sizes.
+The desktop's 4096-byte body limit is not an automatic ESP32 memory budget.
+
+Use explicit byte lengths for encrypted and protobuf data. Binary payloads can
+contain zero bytes, so text-string termination must not determine their length.
+Keep text storage and binary packet storage conceptually separate. Be careful
+with signed character conversions, integer sizes, and borrowed buffer lifetimes.
+
+Reuse buffers where practical. Repeatedly rebuilding strings or allocating
+clients can increase heap pressure during long-running operation. NimBLE's
+guidance recommends retaining useful client instances and fetching only the
+services and characteristics actually needed. A retained client object still
+needs a fresh Xiaomi authentication session after reconnection. [4]
+
+
+11. Develop in stages and diagnose the failed stage
+--------------------------------------------------
+First confirm that the ESP32 can discover the target address. Next establish
+the connection, discover the two endpoints, and confirm incoming events.
+Then complete authentication before adding the notification command.
+
+Use a short ASCII message for the first screen test. After that works, test
+UTF-8 text, a message that requires fragmentation, repeated messages, a forced
+disconnect, a reboot, and reconnection. Verify the displayed notification as
+well as the protocol acknowledgement; the latter confirms packet receipt,
+not visibility on the screen.
+
+Useful Serial Monitor diagnostics include the current state, disconnect reason,
+negotiated MTU, packet length, command type, fragment number, and ACK status.
+Avoid logging the real auth key or derived session keys.
+
+Common failure clues:
+
+  Band not found: competing phone connection, range, or wrong address.
+  Connection fails: address type, an occupied band, or BLE stack configuration.
+  No handshake reply: missing subscription, wrong endpoint, or framing error.
+  HMAC mismatch: wrong key bytes, nonce ordering, or key-derivation inputs.
+  CCM failure: direction keys, nonce layout, tag handling, or corrupted bytes.
+  Short messages work, long ones fail: MTU budgeting or fragment handling.
+  Messages acknowledged but unseen: message fields, band notification list,
+  display settings, or Do Not Disturb.
+  Reconnect fails: stale events, session state, or characteristic references.
+
+
+12. Extend to several bands after one works reliably
+----------------------------------------------------
+Represent each band as a separate hardcoded record with a label, MAC, and key.
+Start by serving selected bands sequentially. Keep the authentication state,
+queues, counters, and partial incoming messages separate for every connection.
+
+A long-lived connection can reduce repeated handshakes for frequent alerts,
+but can also keep Mi Fitness from reconnecting. For occasional alerts, connect,
+authenticate, send, wait for acknowledgement, and disconnect. Choose the
+connection policy according to how the band will be used.
+
+Consider simultaneous connections only after measuring the chosen board and
+stack's connection limits, memory use, and latency. Never share a session key
+or packet counter across bands, even if their notification text is identical.
+
+
+Reference material
+------------------
+The design advice above combines the existing, tested Python implementation
+with the following official project documentation. API details should be
+checked against the versions installed in Arduino IDE.
+
+Local behavioral references in this project:
+  miband_notify.py: annotated connection, authentication, framing, and messages.
+  test_miband.py: synthetic crypto, serialization, and transport checks.
+  reference/xiaomi.proto: message field definitions.
+  reference/XiaomiAuthService.java and XiaomiCharacteristic.java: upstream
+  authentication and transport reference material.
+  NOTICE.txt and reference/LICENSE: attribution and license information for
+  the Gadgetbridge-derived implementation.
+
+[1] Espressif Arduino core: supported features and chip differences
+https://docs.espressif.com/projects/arduino-esp32/en/latest/libraries.html
+
+[2] NimBLE-Arduino: client connection and MTU interfaces
+https://h2zero.github.io/NimBLE-Arduino/class_nim_b_l_e_client.html
+
+[3] NimBLE-Arduino: remote characteristic subscriptions and properties
+https://h2zero.github.io/NimBLE-Arduino/class_nim_b_l_e_remote_characteristic.html
+
+[4] NimBLE-Arduino: resource use and client lifecycle guidance
+https://h2zero.github.io/NimBLE-Arduino/md__usage__tips.html
+
+[5] NimBLE-Arduino: Bluetooth addresses and address types
+https://h2zero.github.io/NimBLE-Arduino/class_nim_b_l_e_address.html
+
+[6] Espressif: Mbed TLS integration and configuration
+https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/protocols/mbedtls.html
+
+[7] Espressif: hardware random numbers and entropy prerequisites
+https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/system/random.html
+
+[8] Mbed TLS: CCM encryption, tag storage, and authenticated decryption
+https://mbed-tls.readthedocs.io/projects/api/en/v3.6.3/api/file/ccm_8h/

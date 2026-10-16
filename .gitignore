@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+.pytest_cache/
+# Band credential files can have any name. Only safe registries and examples
+# are eligible for publication; never commit real authentication keys.
+*.json
+!bands.json
+!*.example.json
+*.private.json
+.env
+.env.*
+!.env.example
+*.db
+*-wal
+*-shm
+miband-*/

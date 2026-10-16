@@ -1,0 +1,19 @@
+This project's Xiaomi protocol implementation in miband_notify.py is adapted
+from Gadgetbridge and is distributed under AGPL-3.0-or-later.
+
+Gadgetbridge copyright holders for the referenced files include:
+Copyright (C) 2023-2024 Andreas Shimokawa, Jose Rebelo, Yoran Vulker.
+Original author names and license notices are retained in reference/*.java.
+
+Sources retrieved from the upstream GitHub mirror:
+https://github.com/Freeyourgadget/Gadgetbridge
+app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/
+  XiaomiAuthService.java
+  XiaomiCharacteristic.java
+  XiaomiBleSupport.java
+  XiaomiUuids.java
+  services/XiaomiNotificationService.java
+app/src/main/proto/xiaomi.proto
+
+The license text is in reference/LICENSE.
+This program comes without warranty; see that license for details.
